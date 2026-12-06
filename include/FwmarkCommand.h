@@ -21,38 +21,7 @@
 #include <sys/socket.h>
 #include <sys/types.h>
 
-// Additional information sent with ON_CONNECT_COMPLETE command
-struct FwmarkConnectInfo {
-    int error;
-    unsigned latencyMs;
-    union {
-        sockaddr s;
-        sockaddr_in sin;
-        sockaddr_in6 sin6;
-    } addr = {};
-
-    FwmarkConnectInfo() : error(0), latencyMs(0) {}
-
-    FwmarkConnectInfo(const int connectErrno, const unsigned latency, const sockaddr* saddr) {
-        error = connectErrno;
-        latencyMs = latency;
-        if (saddr->sa_family == AF_INET) {
-            addr.sin = *((struct sockaddr_in*) saddr);
-        } else if (saddr->sa_family == AF_INET6) {
-            addr.sin6 = *((struct sockaddr_in6*) saddr);
-        } else {
-            // Cannot happen because we only call this if shouldSetFwmark returns true, and thus
-            // the address family is one we understand.
-            addr.s.sa_family = AF_UNSPEC;
-        }
-    }
-};
-
 // Commands sent from clients to the fwmark server to mark sockets (i.e., set their SO_MARK).
-// ON_CONNECT_COMPLETE command should be accompanied by FwmarkConnectInfo which should  contain
-// info about that connect attempt
-// TODO: rework this struct into a more flexible data structure such as union or
-// a hierarchy class.
 struct FwmarkCommand {
     enum CmdId {
         ON_ACCEPT,
@@ -60,20 +29,20 @@ struct FwmarkCommand {
         SELECT_NETWORK,
         PROTECT_FROM_VPN,
         SELECT_FOR_USER,
-        QUERY_USER_ACCESS,
-        ON_CONNECT_COMPLETE,
         TAG_SOCKET,
         UNTAG_SOCKET,
         ON_SENDMMSG,
         ON_SENDMSG,
         ON_SENDTO,
     } cmdId;
-    unsigned netId;  // used only in the SELECT_NETWORK command; ignored otherwise.
-    uid_t uid;       // used in the SELECT_FOR_USER, QUERY_USER_ACCESS, TAG_SOCKET,
-                     // SET_COUNTERSET, and DELETE_TAGDATA command; ignored otherwise.
-    uint32_t trafficCtrlInfo;  // used in TAG_SOCKET, SET_COUNTERSET and SET_PACIFIER command;
-                               // ignored otherwise. Depend on the case, it can be a tag, a
-                               // counterSet or a pacifier signal.
+    unsigned netId;  // only used in SELECT_NETWORK
+    uid_t uid;       // only used in SELECT_FOR_USER, TAG_SOCKET
+    uint32_t tag;    // only used in TAG_SOCKET
+    union {
+        sockaddr s;
+        sockaddr_in sin;
+        sockaddr_in6 sin6;
+    } addr = {};
 
     static bool isSupportedFamily(int socketFamily) {
         return socketFamily == AF_INET || socketFamily == AF_INET6;

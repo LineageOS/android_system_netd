@@ -42,9 +42,11 @@ cc_library_static {
         "netd_aidl_interface_lateststable_cpp_shared",
         "netd_defaults",
     ],
-    include_dirs: [
-        "system/netd/include",
-        "system/netd/server/binder",
+    local_include_dirs: [
+        "binder",
+    ],
+    header_libs: [
+        "libnetd_client_headers",
     ],
     srcs: [
         "BandwidthController.cpp",
@@ -93,8 +95,8 @@ cc_defaults {
         "netd_aidl_interface_lateststable_cpp_shared",
         "netd_defaults",
     ],
-    include_dirs: [
-        "system/netd/include",
+    header_libs: [
+        "libnetd_client_headers",
     ],
     shared_libs: [
         "android.system.net.netd@1.0",
@@ -116,7 +118,6 @@ cc_defaults {
         "libselinux",
         "libsysutils",
         "libutils",
-        "mdns_aidl_interface-V1-cpp",
         "netd_event_listener_interface-V1-cpp",
         "oemnetd_aidl_interface-cpp",
         "libaconfig_storage_read_api_cc",
@@ -132,7 +133,6 @@ cc_defaults {
         "EventReporter.cpp",
         "FwmarkServer.cpp",
         "LocalNetwork.cpp",
-        "MDnsService.cpp",
         "NetdCommand.cpp",
         "NetdHwAidlService.cpp",
         "NetdHwService.cpp",
@@ -163,6 +163,7 @@ cc_binary {
     vintf_fragment_modules: ["android.system.net.netd-service.xml"],
     required: [
         "mainline_tethering_platform_components",
+        "netutils-wrapper-1.0",
     ],
     srcs: [
         "main.cpp",
@@ -177,9 +178,6 @@ cc_binary {
     defaults: [
         "netd_aidl_interface_lateststable_cpp_shared",
         "netd_defaults",
-    ],
-    include_dirs: [
-        "system/netd/include",
     ],
     header_libs: [
         "libnetd_client_headers",
@@ -212,10 +210,11 @@ cc_test {
     ],
     test_suites: ["device-tests"],
     require_root: true,
-    include_dirs: [
-        "system/netd/include",
-        "system/netd/server/binder",
-        "system/netd/tests",
+    local_include_dirs: [
+        "binder",
+    ],
+    header_libs: [
+        "libnetd_client_headers",
     ],
     tidy_timeout_srcs: [
         "BandwidthControllerTest.cpp",
@@ -230,6 +229,7 @@ cc_test {
         "InterfaceControllerTest.cpp",
         "IptablesBaseTest.cpp",
         "IptablesRestoreControllerTest.cpp",
+        "NetdHwUtilsTest.cpp",
         "NFLogListenerTest.cpp",
         "RouteControllerTest.cpp",
         "SockDiagTest.cpp",
@@ -273,7 +273,6 @@ cc_defaults {
         cc: [
             "cken@google.com",
         ],
-        triage_assignee: "waghpawan@google.com",
     },
 }
 

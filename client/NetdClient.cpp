@@ -58,9 +58,9 @@ constexpr char PROPERTY_REDIRECT_SOCKET_CALLS[] = "ro.vendor.redirect_socket_cal
 // System Server at runtime. Note: accept4(), socket(), connect() are always shimmed.
 constexpr char PROPERTY_REDIRECT_SOCKET_CALLS_HOOKED[] = "net.redirect_socket_calls.hooked";
 
-std::atomic_uint netIdForProcess(NETID_UNSET);
-std::atomic_uint netIdForResolv(NETID_UNSET);
-std::atomic_bool allowNetworkingForProcess(true);
+constinit std::atomic_uint netIdForProcess(NETID_UNSET);
+constinit std::atomic_uint netIdForResolv(NETID_UNSET);
+constinit std::atomic_bool allowNetworkingForProcess(true);
 
 typedef int (*Accept4FunctionType)(int, sockaddr*, socklen_t*, int);
 typedef int (*ConnectFunctionType)(int, const sockaddr*, socklen_t);
@@ -139,8 +139,8 @@ int netdClientAccept4(int sockfd, sockaddr* addr, socklen_t* addrlen, int flags)
         }
     }
     if (FwmarkClient::shouldSetFwmark(family)) {
-        FwmarkCommand command = {FwmarkCommand::ON_ACCEPT, 0, 0, 0};
-        if (int error = FwmarkClient().send(&command, acceptedSocket, nullptr)) {
+        if (int error = FwmarkClient().send(acceptedSocket, FwmarkCommand::ON_ACCEPT, 0, 0, 0,
+                                            nullptr)) {
             return closeFdAndSetErrno(acceptedSocket, error);
         }
     }
@@ -152,9 +152,7 @@ int netdClientConnect(int sockfd, const sockaddr* addr, socklen_t addrlen) {
         // get this out of the way to avoid initializing a stopwatch
         return libcConnect(sockfd, addr, addrlen);
     } else {
-        FwmarkCommand command = {FwmarkCommand::ON_CONNECT, 0, 0, 0};
-        FwmarkConnectInfo connectInfo(0, 0, addr);
-        int error = FwmarkClient().send(&command, sockfd, &connectInfo);
+        int error = FwmarkClient().send(sockfd, FwmarkCommand::ON_CONNECT, 0, 0, 0, addr);
 
         if (error) {
             errno = -error;
@@ -162,23 +160,7 @@ int netdClientConnect(int sockfd, const sockaddr* addr, socklen_t addrlen) {
         }
     }
 
-    // Latency measurement does not include time of sending commands to Fwmark
-    Stopwatch s;
-    const int ret = libcConnect(sockfd, addr, addrlen);
-    // Save errno so it isn't clobbered by sending ON_CONNECT_COMPLETE
-    const int connectErrno = errno;
-    const auto latencyMs = static_cast<unsigned>(s.timeTakenUs() / 1000);
-
-    // Send an ON_CONNECT_COMPLETE command that includes sockaddr and connect latency for reporting
-    FwmarkConnectInfo connectInfo(ret == 0 ? 0 : connectErrno, latencyMs, addr);
-    // TODO: get the netId from the socket mark once we have continuous benchmark runs
-    FwmarkCommand command = {FwmarkCommand::ON_CONNECT_COMPLETE, /* netId (ignored) */ 0,
-                             /* uid (filled in by the server) */ 0, 0};
-    // Ignore return value since it's only used for logging
-    FwmarkClient().send(&command, sockfd, &connectInfo);
-
-    errno = connectErrno;
-    return ret;
+    return libcConnect(sockfd, addr, addrlen);
 }
 
 int netdClientSocket(int domain, int type, int protocol) {
@@ -212,9 +194,7 @@ int netdClientSendmmsg(int sockfd, const mmsghdr* msgs, unsigned int msgcount, i
         if ((msgcount > 0) && (msgs != nullptr) && (msgs[0].msg_hdr.msg_name != nullptr)) {
             addr = reinterpret_cast<const sockaddr*>(msgs[0].msg_hdr.msg_name);
             if ((addr != nullptr) && (FwmarkCommand::isSupportedFamily(addr->sa_family))) {
-                FwmarkConnectInfo sendmmsgInfo(0, 0, addr);
-                FwmarkCommand command = {FwmarkCommand::ON_SENDMMSG, 0, 0, 0};
-                FwmarkClient().send(&command, sockfd, &sendmmsgInfo);
+                FwmarkClient().send(sockfd, FwmarkCommand::ON_SENDMMSG, 0, 0, 0, addr);
             }
         }
     }
@@ -227,9 +207,7 @@ ssize_t netdClientSendmsg(int sockfd, const msghdr* msg, unsigned int flags) {
         if ((msg != nullptr) && (msg->msg_name != nullptr)) {
             addr = reinterpret_cast<const sockaddr*>(msg->msg_name);
             if ((addr != nullptr) && (FwmarkCommand::isSupportedFamily(addr->sa_family))) {
-                FwmarkConnectInfo sendmsgInfo(0, 0, addr);
-                FwmarkCommand command = {FwmarkCommand::ON_SENDMSG, 0, 0, 0};
-                FwmarkClient().send(&command, sockfd, &sendmsgInfo);
+                FwmarkClient().send(sockfd, FwmarkCommand::ON_SENDMSG, 0, 0, 0, addr);
             }
         }
     }
@@ -240,9 +218,7 @@ int netdClientSendto(int sockfd, const void* buf, size_t bufsize, int flags, con
                      socklen_t addrlen) {
     if (propertyValueIsTrue(PROPERTY_REDIRECT_SOCKET_CALLS_HOOKED) && !checkSocket(sockfd)) {
         if ((addr != nullptr) && (FwmarkCommand::isSupportedFamily(addr->sa_family))) {
-            FwmarkConnectInfo sendtoInfo(0, 0, addr);
-            FwmarkCommand command = {FwmarkCommand::ON_SENDTO, 0, 0, 0};
-            FwmarkClient().send(&command, sockfd, &sendtoInfo);
+            FwmarkClient().send(sockfd, FwmarkCommand::ON_SENDTO, 0, 0, 0, addr);
         }
     }
     return libcSendto(sockfd, buf, bufsize, flags, addr, addrlen);
@@ -484,8 +460,7 @@ extern "C" unsigned getNetworkForProcess() {
 extern "C" int setNetworkForSocket(unsigned netId, int socketFd) {
     CHECK_SOCKET_IS_MARKABLE(socketFd);
     netId &= ~NETID_USE_LOCAL_NAMESERVERS;
-    FwmarkCommand command = {FwmarkCommand::SELECT_NETWORK, netId, 0, 0};
-    return FwmarkClient().send(&command, socketFd, nullptr);
+    return FwmarkClient().send(socketFd, FwmarkCommand::SELECT_NETWORK, netId, 0, 0, nullptr);
 }
 
 extern "C" int setNetworkForProcess(unsigned netId) {
@@ -498,31 +473,22 @@ extern "C" int setNetworkForResolv(unsigned netId) {
 
 extern "C" int protectFromVpn(int socketFd) {
     CHECK_SOCKET_IS_MARKABLE(socketFd);
-    FwmarkCommand command = {FwmarkCommand::PROTECT_FROM_VPN, 0, 0, 0};
-    return FwmarkClient().send(&command, socketFd, nullptr);
+    return FwmarkClient().send(socketFd, FwmarkCommand::PROTECT_FROM_VPN, 0, 0, 0, nullptr);
 }
 
 extern "C" int setNetworkForUser(uid_t uid, int socketFd) {
     CHECK_SOCKET_IS_MARKABLE(socketFd);
-    FwmarkCommand command = {FwmarkCommand::SELECT_FOR_USER, 0, uid, 0};
-    return FwmarkClient().send(&command, socketFd, nullptr);
-}
-
-extern "C" int queryUserAccess(uid_t uid, unsigned netId) {
-    FwmarkCommand command = {FwmarkCommand::QUERY_USER_ACCESS, netId, uid, 0};
-    return FwmarkClient().send(&command, -1, nullptr);
+    return FwmarkClient().send(socketFd, FwmarkCommand::SELECT_FOR_USER, 0, uid, 0, nullptr);
 }
 
 extern "C" int tagSocket(int socketFd, uint32_t tag, uid_t uid) {
     CHECK_SOCKET_IS_MARKABLE(socketFd);
-    FwmarkCommand command = {FwmarkCommand::TAG_SOCKET, 0, uid, tag};
-    return FwmarkClient().send(&command, socketFd, nullptr);
+    return FwmarkClient().send(socketFd, FwmarkCommand::TAG_SOCKET, 0, uid, tag, nullptr);
 }
 
 extern "C" int untagSocket(int socketFd) {
     CHECK_SOCKET_IS_MARKABLE(socketFd);
-    FwmarkCommand command = {FwmarkCommand::UNTAG_SOCKET, 0, 0, 0};
-    return FwmarkClient().send(&command, socketFd, nullptr);
+    return FwmarkClient().send(socketFd, FwmarkCommand::UNTAG_SOCKET, 0, 0, 0, nullptr);
 }
 
 extern "C" int resNetworkQuery(unsigned netId, const char* dname, int ns_class, int ns_type,

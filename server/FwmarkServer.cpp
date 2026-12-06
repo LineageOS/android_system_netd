@@ -26,7 +26,6 @@
 #include <android-base/cmsg.h>
 #include <android-base/logging.h>
 #include <android-base/properties.h>
-#include <binder/IServiceManager.h>
 #include <netd_resolv/resolv.h>  // NETID_UNSET
 
 #include "Fwmark.h"
@@ -38,15 +37,13 @@
 
 using android::base::ReceiveFileDescriptorVector;
 using android::base::unique_fd;
-using android::net::metrics::INetdEventListener;
 
 namespace android {
 namespace net {
 
-FwmarkServer::FwmarkServer(NetworkController* networkController, EventReporter* eventReporter)
+FwmarkServer::FwmarkServer(NetworkController* networkController)
     : SocketListener(SOCKET_NAME, true),
-      mNetworkController(networkController),
-      mEventReporter(eventReporter) {}
+      mNetworkController(networkController) {}
 
 bool FwmarkServer::onDataAvailable(SocketClient* client) {
     int socketFd = -1;
@@ -65,31 +62,12 @@ bool FwmarkServer::onDataAvailable(SocketClient* client) {
     return false;
 }
 
-static bool hasDestinationAddress(FwmarkCommand::CmdId cmdId) {
-    switch (cmdId) {
-      case FwmarkCommand::ON_CONNECT:
-      case FwmarkCommand::ON_CONNECT_COMPLETE:
-      case FwmarkCommand::ON_SENDMSG:
-      case FwmarkCommand::ON_SENDMMSG:
-      case FwmarkCommand::ON_SENDTO:
-        return true;
-      default:
-        return false;
-    }
-}
-
 int FwmarkServer::processClient(SocketClient* client, int* socketFd) {
-    struct {
-        FwmarkCommand command;
-        FwmarkConnectInfo connectInfo;
-    } buf;
-
-    // make sure there is no spurious padding
-    static_assert(sizeof(buf) == sizeof(buf.command) + sizeof(buf.connectInfo));
+    FwmarkCommand command;
 
     std::vector<unique_fd> received_fds;
-    ssize_t messageLength =
-            ReceiveFileDescriptorVector(client->getSocket(), &buf, sizeof(buf), 1, &received_fds);
+    ssize_t messageLength = ReceiveFileDescriptorVector(client->getSocket(), &command,
+                                                        sizeof(command), 1, &received_fds);
 
     if (messageLength < 0) {
         return -errno;
@@ -97,26 +75,11 @@ int FwmarkServer::processClient(SocketClient* client, int* socketFd) {
         return -ESHUTDOWN;
     }
 
-    const FwmarkCommand &command = buf.command;
-    const FwmarkConnectInfo &connectInfo = buf.connectInfo;
-
-    size_t expectedLen = sizeof(command);
-    if (hasDestinationAddress(command.cmdId)) {
-        expectedLen += sizeof(connectInfo);
-    }
-
-    if (messageLength != static_cast<ssize_t>(expectedLen)) {
+    if (messageLength != static_cast<ssize_t>(sizeof(command))) {
         return -EBADMSG;
     }
 
     Permission permission = mNetworkController->getPermissionForUser(client->getUid());
-
-    if (command.cmdId == FwmarkCommand::QUERY_USER_ACCESS) {
-        if ((permission & PERMISSION_SYSTEM) != PERMISSION_SYSTEM) {
-            return -EPERM;
-        }
-        return mNetworkController->checkUserNetworkAccess(command.uid, command.netId);
-    }
 
     if (received_fds.size() != 1) {
         LOG(ERROR) << "FwmarkServer received " << received_fds.size() << " fds from client?";
@@ -186,50 +149,15 @@ int FwmarkServer::processClient(SocketClient* client, int* socketFd) {
             // So, overall (when the explicit bit is not set but the protect bit is set), if the
             // existing NetId is a VPN, don't reset it. Else, set the default network's NetId.
             if (!fwmark.explicitlySelected) {
-                if (family == AF_INET6 && connectInfo.addr.sin6.sin6_scope_id &&
-                    IN6_IS_ADDR_LINKLOCAL(&connectInfo.addr.sin6.sin6_addr)) {
+                if (family == AF_INET6 && command.addr.sin6.sin6_scope_id &&
+                    IN6_IS_ADDR_LINKLOCAL(&command.addr.sin6.sin6_addr)) {
                     fwmark.netId = mNetworkController->getNetworkForInterface(
-                            connectInfo.addr.sin6.sin6_scope_id);
+                            command.addr.sin6.sin6_scope_id);
                 } else if (!fwmark.protectedFromVpn) {
                     fwmark.netId = mNetworkController->getNetworkForConnect(client->getUid());
                 } else if (!mNetworkController->isVirtualNetwork(fwmark.netId)) {
                     fwmark.netId = mNetworkController->getDefaultNetwork();
                 }
-            }
-            break;
-        }
-
-        case FwmarkCommand::ON_CONNECT_COMPLETE: {
-            // Called after a socket connect() completes.
-            // This reports connect event including netId, destination IP address, destination port,
-            // uid, connect latency, and connect errno if any.
-
-            // Skip reporting if connect() happened on a UDP socket.
-            int socketProto;
-            socklen_t intSize = sizeof(socketProto);
-            const int ret = getsockopt(*socketFd, SOL_SOCKET, SO_PROTOCOL, &socketProto, &intSize);
-            if ((ret != 0) || (socketProto == IPPROTO_UDP)) {
-                break;
-            }
-
-            android::sp<android::net::metrics::INetdEventListener> netdEventListener =
-                    mEventReporter->getNetdEventListener();
-
-            if (netdEventListener != nullptr) {
-                char addrstr[INET6_ADDRSTRLEN + IFNAMSIZ];  // ipv6 address + optional %scope
-                char portstr[sizeof("65535")];
-                static_assert(sizeof(addrstr) >= 62);
-                static_assert(sizeof(portstr) >= 6);
-                // Note we need sizeof(connectInfo.addr) here because sizeof(connectInfo.addr.s)
-                // is only 16!!!  'struct sockaddr' is *not* 'struct sockaddr_storage'.
-                const int ret = getnameinfo(&connectInfo.addr.s, sizeof(connectInfo.addr),
-                        addrstr, sizeof(addrstr), portstr, sizeof(portstr),
-                        NI_NUMERICHOST | NI_NUMERICSERV);
-
-                netdEventListener->onConnectEvent(fwmark.netId, connectInfo.error,
-                        connectInfo.latencyMs,
-                        (ret == 0) ? String16(addrstr) : String16(""),
-                        (ret == 0) ? strtoul(portstr, nullptr, 10) : 0, client->getUid());
             }
             break;
         }
@@ -296,8 +224,7 @@ int FwmarkServer::processClient(SocketClient* client, int* socketFd) {
             //    and fall back to current_fsuid().
             uid_t tagUid = command.uid;
             if (static_cast<int>(tagUid) == -1) tagUid = client->getUid();
-            return libnetd_updatable_tagSocket(*socketFd, command.trafficCtrlInfo, tagUid,
-                                               client->getUid());
+            return libnetd_updatable_tagSocket(*socketFd, command.tag, tagUid, client->getUid());
         }
 
         case FwmarkCommand::UNTAG_SOCKET: {
